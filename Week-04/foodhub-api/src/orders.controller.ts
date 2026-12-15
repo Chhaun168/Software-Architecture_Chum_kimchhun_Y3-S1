@@ -2,8 +2,9 @@ import { Body, Controller, Get, Headers, HttpCode, NotFoundException, ConflictEx
 import type { Response } from 'express';
 import { ArrayNotEmpty, IsIn, IsInt, IsString } from 'class-validator';
 import { randomUUID } from 'node:crypto';
-import { IDEMPOTENCY, ORDERS, RESTAURANTS } from './data.js';
+import { IDEMPOTENCY, RESTAURANTS, type Order } from './data.js';
 import { EventsPublisher } from './ordering/events.publisher.js';
+import { PostgresOrderRepository } from './ordering/postgres-order.repository.js';
 
 export class CreateOrderDto {
   @IsInt() restaurantId: number;
@@ -17,39 +18,48 @@ export class UpdateOrderStatusDto {
 
 @Controller('v1/orders')
 export class OrdersController {
-  constructor(private readonly events: EventsPublisher) {}
+  constructor(
+    private readonly events: EventsPublisher,
+    private readonly ordersRepo: PostgresOrderRepository,
+  ) {}
 
   @Post()
   @HttpCode(201)
-  create(@Body() dto: CreateOrderDto,
-         @Headers('idempotency-key') key: string | undefined,
-         @Res({ passthrough: true }) res: Response) {
+  async create(
+    @Body() dto: CreateOrderDto,
+    @Headers('idempotency-key') key: string | undefined,
+    @Res({ passthrough: true }) res: Response,
+  ) {
     if (key && IDEMPOTENCY.has(key)) {
-      res.status(200);                         // same request again: return the first result
-      return ORDERS.get(IDEMPOTENCY.get(key)!);
+      const existingId = IDEMPOTENCY.get(key)!;
+      const existingOrder = await this.ordersRepo.findById(existingId);
+      if (existingOrder) {
+        res.status(200);
+        return existingOrder;
+      }
     }
-    if (!RESTAURANTS.some(r => r.id === dto.restaurantId)) {
+    if (!RESTAURANTS.some((r) => r.id === dto.restaurantId)) {
       throw new NotFoundException('restaurant not found');
     }
-    const order = { id: randomUUID(), status: 'PLACED', ...dto };
-    ORDERS.set(order.id, order);
-    if (key) IDEMPOTENCY.set(key, order.id);
-    this.events.publish('OrderPlaced', { orderId: order.id, restaurantId: dto.restaurantId, items: dto.items });
-    return order;
+    const order: Order = { id: randomUUID(), status: 'PLACED', ...dto };
+    const saved = await this.ordersRepo.create(order);
+    if (key) IDEMPOTENCY.set(key, saved.id);
+    this.events.publish('OrderPlaced', { orderId: saved.id, restaurantId: dto.restaurantId, items: dto.items });
+    return saved;
   }
 
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    const order = ORDERS.get(id);
+  async findOne(@Param('id') id: string) {
+    const order = await this.ordersRepo.findById(id);
     if (!order) throw new NotFoundException('order not found');
     return order;
   }
 
   @Patch(':id')
-  updateStatus(@Param('id') id: string, @Body() dto: UpdateOrderStatusDto) {
-    const order = ORDERS.get(id);
+  async updateStatus(@Param('id') id: string, @Body() dto: UpdateOrderStatusDto) {
+    const order = await this.ordersRepo.findById(id);
     if (!order) throw new NotFoundException('order not found');
-    
+
     const current = order.status;
     const next = dto.status;
 
@@ -65,8 +75,8 @@ export class OrdersController {
       throw new ConflictException(`invalid status transition from ${current} to ${next}`);
     }
 
-    order.status = next;
-    ORDERS.set(id, order);
-    return order;
+    const updated = await this.ordersRepo.updateStatus(id, next);
+    if (!updated) throw new NotFoundException('order not found');
+    return updated;
   }
 }
